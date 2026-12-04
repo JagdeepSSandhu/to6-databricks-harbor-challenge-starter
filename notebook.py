@@ -1,4 +1,11 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# dependencies = [
+#   "shap==0.49.1",
+# ]
+# ///
 # MAGIC %md
 # MAGIC # The Harbor group's list
 # MAGIC Follow CHALLENGE.md. These headings are a starting point; implement and check each stage yourself.
@@ -7,18 +14,22 @@
 # MAGIC Check the runtime, install SHAP, then restart Python before setup.
 
 # COMMAND ----------
+
 import sys
 
 if sys.version_info[:2] != (3, 12):
     raise RuntimeError(f"Select the assigned serverless Python 3.12 environment, then rerun. Current: {sys.version}")
 
 # COMMAND ----------
+
 # MAGIC %pip install shap==0.49.1
 
 # COMMAND ----------
+
 dbutils.library.restartPython()
 
 # COMMAND ----------
+
 # Given browser setup
 import hashlib
 from pathlib import Path
@@ -37,31 +48,101 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
        "outputs": "outputs/ beside this notebook"})
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 1. Know the group's result
 # MAGIC See CHALLENGE.md, outcome 1, and rule 4.
 
 # COMMAND ----------
-# Your work here.
+
+# Describe the exam_result column by its actual data values
+df = spark.table("training.to6_challenge4_inputs.closed_returns")
+df.printSchema()
+
+# Show distinct values, their counts, and proportions
+total = df.count()
+print(f"Total rows: {total}\n")
+
+exam_result_dist = (
+    df.groupBy("exam_result")
+    .count()
+    .orderBy("count", ascending=False)
+)
+exam_result_dist.show(100, truncate=False)
+
+# Also show as proportions
+from pyspark.sql.functions import col, round as spark_round
+exam_result_dist.withColumn("pct", spark_round(col("count") / total * 100, 2)).show(100, truncate=False)
+
+
+print(f"Exam result distribution: {exam_result_dist.toPandas().to_dict()}")
+print("Baseline of nochange", "accuracy=" + str((2713/3210)*100))
+
+
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 2. Choose what the model may learn from
 # MAGIC See CHALLENGE.md, outcome 2, and rules 1 to 3.
 
 # COMMAND ----------
-# Your work here.
+
+# DBTITLE 1,Choose model features
+# If I am fitting a machine learning model to predict exam_result in the closed_returns delta table, what columns should I use as features. Please suggest the features to use for this model.
+
+# Kept features: each comes from the filed return or records that exist before the return is scored (rule 1).
+#   wages_amt              - Form 1040 body, written when filed
+#   wages_prior_year_amt   - previous year's Form 1040, already on file before this return arrives
+#   agi_amt                - Form 1040 body, written when filed
+#   deduction_amt          - Form 1040 body, written when filed
+#   total_tax_amt          - Form 1040 body, written when filed
+#   withholding_amt        - Form 1040 body, written when filed; 272 of 3,210 rows empty (257 among closed results) -> fill 0 plus a missing flag
+#   withholding_missing    - 1 where withholding_amt is empty, so a missing amount differs from a true 0 (outcome 2)
+#   prior_year_amended     - filing records, known before this year's return is filed
+# Left out: return_id (identifier), filer_zip (where the filer lives, rule 2), synthetic_group (rule 3),
+#   posted_adjustment_amt (written when the case closes: nonzero for 99% of 'change' and 0% of 'no change' - label leakage),
+#   tax_year (used only to split train/judge/list; 2024 is outside the training range), exam_result (the label).
+from pyspark.sql import functions as F
+
+NUMERIC_FEATURES = [
+    "wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt",
+    "total_tax_amt", "withholding_amt", "prior_year_amended",
+]
+FEATURES = NUMERIC_FEATURES + ["withholding_missing"]
+
+def prepare(table_df):
+    """Add the missing flag and fill empty withholding with 0, keeping the two cases distinct."""
+    return (
+        table_df
+        .withColumn("withholding_missing", F.col("withholding_amt").isNull().cast("int"))
+        .withColumn("withholding_amt", F.coalesce(F.col("withholding_amt"), F.lit(0.0)))
+    )
+
+# Rule 4: only closed examinations carry a result; label 1 = change.
+labelled = (
+    prepare(spark.table(CLOSED_TABLE))
+    .where(F.col("exam_result").isNotNull())
+    .withColumn("label", (F.col("exam_result") == "change").cast("int"))
+)
+print("Features:", FEATURES)
+labelled.groupBy("tax_year", "label").count().orderBy("tax_year", "label").show()
+
+
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 3. Train and record two candidates
 # MAGIC See CHALLENGE.md, outcome 3, and rules 5 and 6.
 # MAGIC Record each candidate as its own run in `EXPERIMENT`. Call the helper below after logging both final runs' metrics.
 
 # COMMAND ----------
+
 # Your work here.
 
 # COMMAND ----------
+
 # Given: export just this execution's two MLflow runs. Call after both are finished.
 import mlflow
 import pandas as pd
@@ -84,14 +165,17 @@ def export_candidate_runs(first_run_id, second_run_id):
     pd.DataFrame(rows).to_csv(OUTPUTS / "runs.csv", index=False)
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 4. Set the group's list
 # MAGIC See CHALLENGE.md, outcome 4, and rule 7.
 
 # COMMAND ----------
+
 # Your work here.
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 5. Make the list defensible
 # MAGIC See CHALLENGE.md, outcome 5, and rules 3 and 8.
@@ -108,6 +192,7 @@ def export_candidate_runs(first_run_id, second_run_id):
 # MAGIC "Background dataset has … Subsampling to 100": it is normal.
 
 # COMMAND ----------
+
 # Given: each feature's push on one return's output, from SHAP, for a logistic regression or a tree.
 import pandas as pd
 
@@ -164,9 +249,11 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
     return table.reindex(table["push"].abs().sort_values(ascending=False).index).reset_index(drop=True)
 
 # COMMAND ----------
+
 # Your work here.
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 6. Two tasks: trained model or prompting; the report and the exports
 # MAGIC See CHALLENGE.md, outcome 6, and "What to submit and how it is checked".
@@ -177,4 +264,5 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 # MAGIC Write SUBMISSION.md beside this notebook and the exports under `OUTPUTS`, at the root of your fork's Git folder.
 
 # COMMAND ----------
+
 # Your work here.
