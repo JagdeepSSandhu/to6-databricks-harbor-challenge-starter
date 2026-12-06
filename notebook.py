@@ -109,7 +109,6 @@ NUMERIC_FEATURES = [
     "wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt",
     "total_tax_amt", "withholding_amt", "prior_year_amended",
 ]
-FEATURES = NUMERIC_FEATURES + ["withholding_missing"]
 
 def prepare(table_df):
     """Add the missing flag and fill empty withholding with 0, keeping the two cases distinct."""
@@ -125,7 +124,7 @@ labelled = (
     .where(F.col("exam_result").isNotNull())
     .withColumn("label", (F.col("exam_result") == "change").cast("int"))
 )
-print("Features:", FEATURES)
+print("Features:", NUMERIC_FEATURES)
 labelled.groupBy("tax_year", "label").count().orderBy("tax_year", "label").show()
 
 
@@ -139,14 +138,186 @@ labelled.groupBy("tax_year", "label").count().orderBy("tax_year", "label").show(
 
 # COMMAND ----------
 
-# Your work here.
+import mlflow
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    precision_score,
+    recall_score,
+)
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
+
+FEATURES = [
+    "wages_amt",
+    "wages_prior_year_amt",
+    "agi_amt",
+    "deduction_amt",
+    "total_tax_amt",
+    "withholding_amt",
+    "prior_year_amended",
+    "deduction_missing",
+]
+
+train = spark.table("training.to6_c3_aa72a91315d8.model_train").toPandas()
+valid = spark.table("training.to6_c3_aa72a91315d8.model_valid").toPandas()
+
+LABEL_TO_INT = {"no change": 0, "change": 1}
+INT_TO_LABEL = {0: "no change", 1: "change"}
+
+# Adjust after Outcome 4 threshold tuning & Rule 7 capacity check
+CHOSEN_THRESHOLD = 0.50
+BASELINE_ACCURACY = 0.84517  # decimal scale [0.0, 1.0]; use 84.517 if comparing 0-100 scale
+CAPACITY_LIMIT = 500 * .04
+CANDIDATE_THRESHOLDS = [0.50, 0.60, 0.70, 0.80]
+
+
+def prep_features(df: pd.DataFrame) -> pd.DataFrame:
+  out = df.copy()
+  out["deduction_missing"] = out["deduction_amt"].isna().astype(int)
+  return out[FEATURES].fillna(0)
+
+
+def prepare_labeled_xy(df: pd.DataFrame):
+  """Filter out missing/unrecognized exam_result values and encode 'change' as 1, 'no change' as 0."""
+  normalized = df["exam_result"].astype(str).str.strip().str.lower()
+  valid_mask = df["exam_result"].notna() & normalized.isin(LABEL_TO_INT.keys())
+  clean = df.loc[valid_mask].copy()
+  X = prep_features(clean)
+  y = normalized.loc[valid_mask].map(LABEL_TO_INT).astype(int)
+  return X, y, clean
+
+
+def score_predictions(
+    y_true: np.ndarray, y_prob: np.ndarray, threshold: float
+) -> dict[str, float]:
+  y_pred = (y_prob >= threshold).astype(int)
+  tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+  return {
+      "tn": float(tn),
+      "fp": float(fp),
+      "fn": float(fn),
+      "tp": float(tp),
+      "precision": float(
+          precision_score(y_true, y_pred, pos_label=1, zero_division=0)
+      ),
+      "recall": float(
+          recall_score(y_true, y_pred, pos_label=1, zero_division=0)
+      ),
+      "accuracy": float(accuracy_score(y_true, y_pred)),
+  }
+
+
+# --- Training & 2023 Evaluation ---
+combined = pd.concat([train, valid], ignore_index=True)
+
+if "tax_year" in combined.columns and (combined["tax_year"] == 2023).any():
+  df_2023_raw = combined[combined["tax_year"] == 2023].copy()
+  df_train_raw = combined[
+      combined["tax_year"].notna() & (combined["tax_year"] < 2023)
+  ].copy()
+  if df_train_raw.empty:
+    df_train_raw = train.copy()
+else:
+  df_train_raw = train.copy()
+  df_2023_raw = valid.copy()
+
+X_train, y_train, _ = prepare_labeled_xy(df_train_raw)
+X_2023, y_2023, _ = prepare_labeled_xy(df_2023_raw)
+
+models = {
+    "logistic-regression": make_pipeline(
+        StandardScaler(), LogisticRegression(max_iter=1000)
+    ),
+    "decision-tree": DecisionTreeClassifier(max_depth=3, random_state=0),
+}
+
+fitted_models = {}
+rows_2023_default = []
+threshold_candidates = []
+
+for name, estimator in models.items():
+  estimator.fit(X_train, y_train)
+  fitted_models[name] = estimator
+  probs_2023 = estimator.predict_proba(X_2023)[:, 1]
+
+  # 2023 summary at default 0.50 threshold
+  default_metrics = score_predictions(y_2023, probs_2023, 0.50)
+  rows_2023_default.append({
+      "candidate": name,
+      "threshold": 0.50,
+      "right_no_change_tn": int(default_metrics["tn"]),
+      "wrong_change_fp": int(default_metrics["fp"]),
+      "wrong_no_change_fn": int(default_metrics["fn"]),
+      "right_change_tp": int(default_metrics["tp"]),
+      "flagged_count": int(default_metrics["tp"] + default_metrics["fp"]),
+      "precision": round(default_metrics["precision"], 4),
+      "recall": round(default_metrics["recall"], 4),
+      "accuracy": round(default_metrics["accuracy"], 5),
+  })
+
+  # Search candidate thresholds for highest precision within capacity
+  for t in CANDIDATE_THRESHOLDS:
+    m = score_predictions(y_2023, probs_2023, t)
+    flagged = int(m["tp"] + m["fp"])
+    threshold_candidates.append({
+        "candidate": name,
+        "threshold": t,
+        "within_capacity": flagged <= CAPACITY_LIMIT,
+        "flagged_count": flagged,
+        **m,
+    })
+
+print("=== 2023 Returns: Candidate Counts (at threshold=0.50), Precision & Recall ===")
+display(pd.DataFrame(rows_2023_default))
+
+grid_df = pd.DataFrame(threshold_candidates)
+eligible = grid_df[grid_df["within_capacity"]]
+selection_pool = eligible if not eligible.empty else grid_df
+best_choice = selection_pool.sort_values(
+    by=["precision", "tp", "recall"], ascending=[False, False, False]
+).iloc[0]
+
+chosen_candidate = best_choice["candidate"]
+chosen_threshold = float(best_choice["threshold"])
+chosen_model = fitted_models[chosen_candidate]
+
+print(
+    f"Selected: {chosen_candidate} @ threshold={chosen_threshold:.2f} | "
+    f"2023 precision={best_choice['precision']:.4f}, recall={best_choice['recall']:.4f}, "
+    f"flagged={int(best_choice['flagged_count'])} / {CAPACITY_LIMIT}"
+)
+
+# --- Log Each Candidate as Its Own MLflow Run & Export via Helper ---
+mlflow.set_experiment(EXPERIMENT)
+logged_runs = []
+
+for name, estimator in fitted_models.items():
+  probs_2023 = estimator.predict_proba(X_2023)[:, 1]
+  run_metrics = score_predictions(y_2023, probs_2023, chosen_threshold)
+
+  with mlflow.start_run(run_name=name) as run:
+    mlflow.log_param("threshold", chosen_threshold)
+    mlflow.log_param("positive_class", "change")
+    mlflow.log_metrics(run_metrics)
+    logged_runs.append({
+        "run_id": run.info.run_id,
+        "run_name": name,
+        **run_metrics,
+    })
+
+
+    
 
 # COMMAND ----------
 
 # Given: export just this execution's two MLflow runs. Call after both are finished.
 import mlflow
 import pandas as pd
-
 
 def export_candidate_runs(first_run_id, second_run_id):
     experiment = mlflow.get_experiment_by_name(EXPERIMENT)
@@ -164,6 +335,17 @@ def export_candidate_runs(first_run_id, second_run_id):
     OUTPUTS.mkdir(exist_ok=True)
     pd.DataFrame(rows).to_csv(OUTPUTS / "runs.csv", index=False)
 
+
+# Export the two finished runs via the notebook helper
+export_candidate_runs(logged_runs[0]["run_id"], logged_runs[1]["run_id"])
+
+comparison_df = pd.DataFrame(logged_runs)
+comparison_df["baseline_accuracy"] = BASELINE_ACCURACY
+comparison_df["beats_baseline"] = (
+    comparison_df["accuracy"] > BASELINE_ACCURACY
+)
+display(comparison_df.sort_values(by="precision", ascending=False))
+
 # COMMAND ----------
 
 # MAGIC %md
@@ -172,7 +354,42 @@ def export_candidate_runs(first_run_id, second_run_id):
 
 # COMMAND ----------
 
-# Your work here.
+# --- Score 2024 Returns & Build Group List ---
+if "tax_year" in combined.columns and (combined["tax_year"] == 2024).any():
+  df_2024 = combined[combined["tax_year"] == 2024].copy()
+else:
+  df_2024 = spark.table(NEW_TABLE).toPandas()
+
+X_2024 = prep_features(df_2024)
+df_2024["change_probability"] = chosen_model.predict_proba(X_2024)[:, 1]
+df_2024["predicted_label"] = np.where(
+    df_2024["change_probability"] >= chosen_threshold, "change", "no change"
+)
+
+id_cols = [
+    c
+    for c in [
+        "return_id",
+        "taxpayer_id",
+        "tin",
+        "id",
+        "tax_year",
+        "agi_amt",
+        "deduction_amt",
+        "total_tax_amt",
+    ]
+    if c in df_2024.columns
+]
+
+group_list = (
+    df_2024[df_2024["predicted_label"] == "change"]
+    .sort_values(by="change_probability", ascending=False)
+    .head(int(CAPACITY_LIMIT))[[*id_cols, "change_probability", "predicted_label"]]
+    .reset_index(drop=True)
+)
+
+print(f"=== 2024 Group List ({len(group_list)} returns predicted 'change') ===")
+display(group_list)
 
 # COMMAND ----------
 
