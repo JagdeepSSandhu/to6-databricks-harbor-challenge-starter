@@ -56,22 +56,22 @@ and to run) and the harm of a wrong answer, and who checks the output.
 ### The cover-sheet summary
 
 - **Labelled data the group has:** none. The group keeps no past summaries marked good or bad.
-- **Choice:** TODO (your choice; the notebook's section 6 cell currently records prompting).
-- **Cost to build and to run:** TODO (your words).
-- **Harm of a wrong summary:** TODO (your words).
-- **Data handling for any prompt:** TODO (your words).
-- **Who checks the output:** TODO (your words).
-- **Reasons:** TODO (your words, in full sentences).
+- **Choice:** Use LLM for cover sheet.
+- **Cost to build and to run:** Couple of days development time and a week to validate the results with customer.
+- **Harm of a wrong summary:** Mismatch between model recommendation and the cover letter.
+- **Data handling for any prompt:** Donot include any PII data that could be exposed.
+- **Who checks the output:** Humans are always responsible for checking the output.
+- **Reasons:** LLMs is a good time saver but can't be trusted without human review.
 
 ### Letters about paying over time, sent to one of three teams
 
 - **Labelled data the group has:** 6,000 past letters, each marked with the team that answered it. About 40 new letters arrive each week.
-- **Choice:** TODO (your choice).
-- **Cost to build and to run:** TODO (your words).
+- **Choice:** LLM can classify where to route the letter. 
+- **Cost to build and to run:** Few days of development time to deploy the agentic solution
 - **Harm of a letter sent to the wrong team:** it waits until that team sends it on.
-- **Data handling for any prompt:** TODO (your words).
-- **Who checks the output:** TODO (your words).
-- **Reasons:** TODO (your words, in full sentences).
+- **Data handling for any prompt:** Don't include any PII data.
+- **Who checks the output:** Final decision lies with human reviewer.
+- **Reasons:**  LLMs is a good time saver but can't be trusted without human review.
 
 ## Files and limits
 
