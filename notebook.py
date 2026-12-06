@@ -49,6 +49,24 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 
 # COMMAND ----------
 
+# DBTITLE 1,Pin input versions, seed and tie rule
+# Reproducibility (CHALLENGE.md, "Reproduce the submitted results", step 1).
+# Delta versions read from DESCRIBE HISTORY on 2026-12-06. Change them only with a new evidence run.
+CLOSED_VERSION = 34   # training.to6_challenge4_inputs.closed_returns (3,210 rows)
+NEW_VERSION = 13      # training.to6_challenge4_inputs.new_returns (500 rows)
+SEED = 0
+TIE_RULE = "score descending, then return_id ascending"
+
+
+def read_pinned(table_name, version):
+    """Read a fixed Delta version of a supplied input table."""
+    return spark.read.option("versionAsOf", version).table(table_name)
+
+
+print({"closed_version": CLOSED_VERSION, "new_version": NEW_VERSION, "seed": SEED, "tie_rule": TIE_RULE})
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 1. Know the group's result
 # MAGIC See CHALLENGE.md, outcome 1, and rule 4.
@@ -56,7 +74,7 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 # COMMAND ----------
 
 # Describe the exam_result column by its actual data values
-df = spark.table("training.to6_challenge4_inputs.closed_returns")
+df = read_pinned(CLOSED_TABLE, CLOSED_VERSION)
 df.printSchema()
 
 # Show distinct values, their counts, and proportions
@@ -120,7 +138,7 @@ def prepare(table_df):
 
 # Rule 4: only closed examinations carry a result; label 1 = change.
 labelled = (
-    prepare(spark.table(CLOSED_TABLE))
+    prepare(read_pinned(CLOSED_TABLE, CLOSED_VERSION))
     .where(F.col("exam_result").isNotNull())
     .withColumn("label", (F.col("exam_result") == "change").cast("int"))
 )
@@ -160,25 +178,62 @@ FEATURES = [
     "total_tax_amt",
     "withholding_amt",
     "prior_year_amended",
-    "deduction_missing",
+    "withholding_missing",  # 1 where withholding_amt is empty (outcome 2); deduction_amt is never empty
 ]
 
-train = spark.table("training.to6_c3_aa72a91315d8.model_train").toPandas()
-valid = spark.table("training.to6_c3_aa72a91315d8.model_valid").toPandas()
+# Rule 5: split the pinned closed_returns here (2020-2022 learn, 2023 judge), in a fixed row order.
+_closed_pinned = (
+    read_pinned(CLOSED_TABLE, CLOSED_VERSION).toPandas()
+    .sort_values("return_id").reset_index(drop=True)
+)
+train = _closed_pinned[_closed_pinned["tax_year"] < 2023].copy()
+valid = _closed_pinned[_closed_pinned["tax_year"] == 2023].copy()
 
 LABEL_TO_INT = {"no change": 0, "change": 1}
 INT_TO_LABEL = {0: "no change", 1: "change"}
 
 # Adjust after Outcome 4 threshold tuning & Rule 7 capacity check
 CHOSEN_THRESHOLD = 0.50
-BASELINE_ACCURACY = 0.84517  # decimal scale [0.0, 1.0]; use 84.517 if comparing 0-100 scale
-CAPACITY_LIMIT = 500 * .04
+CAPACITY_PER_100 = 4  # rule 7
+
+
+def capacity_for(n_scored: int) -> int:
+  """Rule 7: 4 returns for every 100 scored, rounded down so the list never exceeds capacity."""
+  return (int(n_scored) * CAPACITY_PER_100) // 100
+
+
+def rank_with_tie_rule(scores, return_ids) -> np.ndarray:
+  """Row positions in list order: score descending, ties broken by return_id ascending."""
+  order = pd.DataFrame({"score": np.asarray(scores), "rid": np.asarray(return_ids)})
+  return order.sort_values(
+      ["score", "rid"], ascending=[False, True], kind="mergesort"
+  ).index.to_numpy()
+
+
+def capacity_cutoff(scores, capacity: int) -> float:
+  """The capacity threshold: the score of the capacity-th ranked return."""
+  ranked = np.sort(np.asarray(scores))[::-1]
+  return float(ranked[capacity - 1]) if capacity > 0 else float("inf")
+
+
+def final_flags(scores, return_ids, threshold: float, capacity: int) -> np.ndarray:
+  """Flag returns with score >= threshold, keeping at most `capacity` by the tie rule."""
+  scores = np.asarray(scores)
+  flags = np.zeros(len(scores), dtype=int)
+  for pos in rank_with_tie_rule(scores, return_ids)[:capacity]:
+    if scores[pos] >= threshold:
+      flags[pos] = 1
+  return flags
+
+
+# 2024 list capacity, counted on the pinned new returns
+CAPACITY_LIMIT = capacity_for(read_pinned(NEW_TABLE, NEW_VERSION).count())
 CANDIDATE_THRESHOLDS = [0.50, 0.60, 0.70, 0.80]
 
 
 def prep_features(df: pd.DataFrame) -> pd.DataFrame:
   out = df.copy()
-  out["deduction_missing"] = out["deduction_amt"].isna().astype(int)
+  out["withholding_missing"] = out["withholding_amt"].isna().astype(int)
   return out[FEATURES].fillna(0)
 
 
@@ -193,9 +248,10 @@ def prepare_labeled_xy(df: pd.DataFrame):
 
 
 def score_predictions(
-    y_true: np.ndarray, y_prob: np.ndarray, threshold: float
+    y_true: np.ndarray, y_prob: np.ndarray, threshold: float, y_pred: np.ndarray | None = None
 ) -> dict[str, float]:
-  y_pred = (y_prob >= threshold).astype(int)
+  if y_pred is None:
+    y_pred = (y_prob >= threshold).astype(int)
   tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
   return {
       "tn": float(tn),
@@ -227,13 +283,21 @@ else:
   df_2023_raw = valid.copy()
 
 X_train, y_train, _ = prepare_labeled_xy(df_train_raw)
-X_2023, y_2023, _ = prepare_labeled_xy(df_2023_raw)
+X_2023, y_2023, clean_2023 = prepare_labeled_xy(df_2023_raw)
+ids_2023 = clean_2023["return_id"].to_numpy()
+CAPACITY_2023 = capacity_for(len(y_2023))  # rule 7: hundreds counted on 2023 closed-result returns
+
+# Majority baseline: learned on 2020-2022 closed results, measured on 2023 closed results
+MAJORITY_CLASS = int(y_train.value_counts().idxmax())
+BASELINE_ACCURACY = float((y_2023 == MAJORITY_CLASS).mean())
+print(f"Majority class={MAJORITY_CLASS} from {len(y_train)} returns (2020-2022); "
+      f"accuracy on {len(y_2023)} returns (2023) = {BASELINE_ACCURACY:.5f}")
 
 models = {
     "logistic-regression": make_pipeline(
         StandardScaler(), LogisticRegression(max_iter=1000)
     ),
-    "decision-tree": DecisionTreeClassifier(max_depth=3, random_state=0),
+    "decision-tree": DecisionTreeClassifier(max_depth=3, random_state=SEED),
 }
 
 fitted_models = {}
@@ -267,7 +331,7 @@ for name, estimator in models.items():
     threshold_candidates.append({
         "candidate": name,
         "threshold": t,
-        "within_capacity": flagged <= CAPACITY_LIMIT,
+        "within_capacity": flagged <= CAPACITY_2023,
         "flagged_count": flagged,
         **m,
     })
@@ -289,26 +353,55 @@ chosen_model = fitted_models[chosen_candidate]
 print(
     f"Selected: {chosen_candidate} @ threshold={chosen_threshold:.2f} | "
     f"2023 precision={best_choice['precision']:.4f}, recall={best_choice['recall']:.4f}, "
-    f"flagged={int(best_choice['flagged_count'])} / {CAPACITY_LIMIT}"
+    f"flagged={int(best_choice['flagged_count'])} / capacity {CAPACITY_2023}"
 )
 
 # --- Log Each Candidate as Its Own MLflow Run & Export via Helper ---
 mlflow.set_experiment(EXPERIMENT)
 logged_runs = []
+holdout_by_run = {}  # run_id -> the exact arrays used for that run's 2023 metrics
 
 for name, estimator in fitted_models.items():
   probs_2023 = estimator.predict_proba(X_2023)[:, 1]
-  run_metrics = score_predictions(y_2023, probs_2023, chosen_threshold)
+  flags_2023 = final_flags(probs_2023, ids_2023, chosen_threshold, CAPACITY_2023)
+  run_metrics = score_predictions(y_2023, probs_2023, chosen_threshold, y_pred=flags_2023)
+  cutoff_2023 = capacity_cutoff(probs_2023, CAPACITY_2023)
 
   with mlflow.start_run(run_name=name) as run:
-    mlflow.log_param("threshold", chosen_threshold)
-    mlflow.log_param("positive_class", "change")
-    mlflow.log_metrics(run_metrics)
+    mlflow.log_params({
+        "threshold": chosen_threshold,
+        "positive_class": "change",
+        "train_years": "2020-2022",
+        "judge_year": "2023",
+        "measure": "confusion counts, precision, recall on 2023 final flags",
+        "capacity_per_100": CAPACITY_PER_100,
+        "capacity_2023": CAPACITY_2023,
+        "tie_rule": TIE_RULE,
+        "seed": SEED,
+        "closed_version": CLOSED_VERSION,
+        "new_version": NEW_VERSION,
+    })
+    mlflow.log_metrics({
+        **run_metrics,
+        "capacity_cutoff_2023": cutoff_2023,
+        "flagged_2023": float(flags_2023.sum()),
+    })
     logged_runs.append({
         "run_id": run.info.run_id,
         "run_name": name,
         **run_metrics,
     })
+    holdout_by_run[run.info.run_id] = {
+        "run_name": name,
+        "return_id": ids_2023,
+        "change_score": probs_2023,
+        "selected": flags_2023,
+        "actual_change": y_2023.to_numpy().astype(int),
+        "capacity_cutoff": cutoff_2023,
+    }
+
+chosen_run_id = next(r["run_id"] for r in logged_runs if r["run_name"] == chosen_candidate)
+print(f"Chosen run: {chosen_candidate} ({chosen_run_id})")
 
 
     
@@ -358,13 +451,24 @@ display(comparison_df.sort_values(by="precision", ascending=False))
 if "tax_year" in combined.columns and (combined["tax_year"] == 2024).any():
   df_2024 = combined[combined["tax_year"] == 2024].copy()
 else:
-  df_2024 = spark.table(NEW_TABLE).toPandas()
+  df_2024 = read_pinned(NEW_TABLE, NEW_VERSION).toPandas()
+
+# Fixed row order so the index used by X_2024 and the pushes cell is stable
+df_2024 = df_2024.sort_values("return_id").reset_index(drop=True)
 
 X_2024 = prep_features(df_2024)
 df_2024["change_probability"] = chosen_model.predict_proba(X_2024)[:, 1]
-df_2024["predicted_label"] = np.where(
-    df_2024["change_probability"] >= chosen_threshold, "change", "no change"
+
+# Rule 7: capacity counted on the 2024 returns; at most CAPACITY_LIMIT flags, ties by TIE_RULE
+CAPACITY_LIMIT = capacity_for(len(df_2024))
+cutoff_2024 = capacity_cutoff(df_2024["change_probability"], CAPACITY_LIMIT)
+df_2024["selected"] = final_flags(
+    df_2024["change_probability"].to_numpy(),
+    df_2024["return_id"].to_numpy(),
+    chosen_threshold,
+    CAPACITY_LIMIT,
 )
+df_2024["predicted_label"] = np.where(df_2024["selected"] == 1, "change", "no change")
 
 id_cols = [
     c
@@ -383,13 +487,86 @@ id_cols = [
 
 group_list = (
     df_2024[df_2024["predicted_label"] == "change"]
-    .sort_values(by="change_probability", ascending=False)
+    .sort_values(by=["change_probability", "return_id"], ascending=[False, True])
     .head(int(CAPACITY_LIMIT))[[*id_cols, "change_probability", "predicted_label"]]
     .reset_index(drop=True)
 )
 
 print(f"=== 2024 Group List ({len(group_list)} returns predicted 'change') ===")
 display(group_list)
+
+# COMMAND ----------
+
+# DBTITLE 1,Export predictions and the check table
+# Exports written directly from the arrays used to evaluate (2023) and serve (2024), at full precision.
+OUTPUTS.mkdir(exist_ok=True)
+
+# --- outputs/holdout_predictions.csv: one row per eligible 2023 return per candidate ---
+holdout_frames = []
+for run_id, h in holdout_by_run.items():
+  frame = pd.DataFrame({
+      "run_id": run_id,
+      "return_id": h["return_id"],
+      "change_score": h["change_score"],
+      "selected": h["selected"].astype(int),
+      "actual_change": h["actual_change"].astype(int),
+  })
+  order = rank_with_tie_rule(frame["change_score"], frame["return_id"])
+  holdout_frames.append(frame.iloc[order])
+holdout_predictions = pd.concat(holdout_frames, ignore_index=True)
+holdout_predictions.to_csv(OUTPUTS / "holdout_predictions.csv", index=False, float_format="%.17g")
+
+# --- outputs/new_returns_list.csv: the 500 new returns in list order ---
+order_2024 = rank_with_tie_rule(df_2024["change_probability"], df_2024["return_id"])
+new_returns_list = pd.DataFrame({
+    "return_id": df_2024["return_id"].to_numpy()[order_2024],
+    "change_score": df_2024["change_probability"].to_numpy()[order_2024],
+    "selected": df_2024["selected"].to_numpy()[order_2024].astype(int),
+})
+new_returns_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False, float_format="%.17g")
+
+
+# --- Check table for SUBMISSION.md (counted from the exported flags) ---
+def batch_row(label, run_id, scores, flags, capacity):
+  scores = np.asarray(scores)
+  cutoff = capacity_cutoff(scores, capacity)
+  return {
+      "check": label,
+      "run_id": run_id,
+      "years": "2023" if "2023" in label else "2024",
+      "batch_size": len(scores),
+      "capacity": capacity,
+      "capacity_score_cutoff": cutoff,
+      "n_above_cutoff": int((scores > cutoff).sum()),
+      "n_equal_cutoff": int((scores == cutoff).sum()),
+      "final_flagged": int(np.asarray(flags).sum()),
+      "policy_threshold": chosen_threshold,
+  }
+
+check_rows = [
+    {"check": "baseline: learn majority class", "years": "2020-2022", "batch_size": len(y_train),
+     "run_id": None, "note": f"majority class = {MAJORITY_CLASS}"},
+    {"check": "baseline: measure accuracy", "years": "2023", "batch_size": len(y_2023),
+     "run_id": None, "note": f"accuracy = {BASELINE_ACCURACY:.5f}"},
+]
+for run_id, h in holdout_by_run.items():
+  part = holdout_predictions[holdout_predictions["run_id"] == run_id]
+  check_rows.append(batch_row(f"{h['run_name']} on 2023", run_id, part["change_score"], part["selected"], CAPACITY_2023))
+check_rows.append(batch_row(f"{chosen_candidate} on 2024 (chosen)", chosen_run_id,
+                            new_returns_list["change_score"], new_returns_list["selected"], CAPACITY_LIMIT))
+check_table = pd.DataFrame(check_rows)
+display(check_table)
+
+# Consistency: confusion counts recomputed from the export must match what each run logged
+for r in logged_runs:
+  part = holdout_predictions[holdout_predictions["run_id"] == r["run_id"]]
+  tp = int(((part.selected == 1) & (part.actual_change == 1)).sum())
+  fp = int(((part.selected == 1) & (part.actual_change == 0)).sum())
+  fn = int(((part.selected == 0) & (part.actual_change == 1)).sum())
+  tn = int(((part.selected == 0) & (part.actual_change == 0)).sum())
+  assert (tn, fp, fn, tp) == (int(r["tn"]), int(r["fp"]), int(r["fn"]), int(r["tp"])), r["run_name"]
+assert len(new_returns_list) == 500 and new_returns_list["selected"].sum() <= CAPACITY_LIMIT
+print("Exports match the logged metrics; files:", sorted(p.name for p in OUTPUTS.glob("*.csv")))
 
 # COMMAND ----------
 
@@ -467,7 +644,150 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+import numpy as np
+import pandas as pd
+
+# --- 1. Explain the top return on the 2024 list in two examiner-readable sentences ---
+ranked_2024 = (
+    df_2024[df_2024["selected"] == 1]
+    .sort_values(by=["change_probability", "return_id"], ascending=[False, True])
+    .head(int(CAPACITY_LIMIT))
+)
+
+if ranked_2024.empty:
+  print("No 2024 returns cleared the chosen threshold.")
+else:
+  top_idx = ranked_2024.index[0]
+  top_row = ranked_2024.loc[top_idx]
+  X_top_2024 = X_2024.loc[[top_idx]]
+
+  # Identify return identifier if available
+  id_col = next(
+      (c for c in ["return_id", "taxpayer_id", "tin", "id"] if c in ranked_2024.columns),
+      None,
+  )
+  return_label = (
+      f"Return {top_row[id_col]}" if id_col is not None else f"Top 2024 return (row {top_idx})"
+  )
+
+  # Match change_label to estimator.classes_
+  final_est = (
+      chosen_model.steps[-1][1]
+      if hasattr(chosen_model, "steps")
+      else chosen_model
+  )
+  change_lbl = 1 if 1 in final_est.classes_ else "change"
+
+  shap_table = pushes(chosen_model, X_train, X_top_2024, change_label=change_lbl)
+  display(shap_table)
+
+  # Format top 3 drivers into readable phrases
+  top_drivers = shap_table.head(3)
+  driver_phrases = []
+  for _, r in top_drivers.iterrows():
+    direction = "upward" if r["push"] > 0 else "downward"
+    val_str = (
+        f"{int(r['value'])}"
+        if float(r["value"]).is_integer()
+        else f"{r['value']:,.2f}"
+    )
+    driver_phrases.append(
+        f"{r['feature']} ({val_str}, pushing {direction} by {r['push']:+.3f})"
+    )
+
+  sentence_1 = (
+      f"{return_label} ranks first on the 2024 review list with a predicted change "
+      f"probability of {top_row['change_probability']:.1%}, driven primarily by "
+      f"{', '.join(driver_phrases)} relative to an average return."
+  )
+  sentence_2 = (
+      "These values indicate why the model prioritized this filing for review "
+      "rather than confirming an error, so examination should verify the underlying "
+      "source documents for those line items."
+  )
+
+  print("\n=== Two-Sentence Examiner Explanation ===")
+  print(f"{sentence_1} {sentence_2}")
+
+# --- 2. Compare Group A vs. Group B selection on 2023 returns ---
+# Automatically detect the group column in df_2023_raw (adjust GROUP_COL if named differently)
+GROUP_COL = next(
+    (
+        c
+        for c in df_2023_raw.columns
+        if "group" in c.lower()
+        or set(df_2023_raw[c].dropna().astype(str).str.strip().unique()).issuperset({"A", "B"})
+    ),
+    None,
+)
+
+if GROUP_COL is None:
+  raise KeyError(
+      f"Could not auto-detect Group A/B column in df_2023_raw. Columns: {list(df_2023_raw.columns)}"
+  )
+
+# Guide for outcome 5: the chosen candidate's final flags on the same eligible 2023 holdout
+# (closed-result returns only), taken from the arrays exported to holdout_predictions.csv.
+_chosen_holdout = holdout_by_run[chosen_run_id]
+eval_2023 = clean_2023.copy()
+assert (eval_2023["return_id"].to_numpy() == _chosen_holdout["return_id"]).all()
+eval_2023["change_probability"] = _chosen_holdout["change_score"]
+eval_2023["selected_by_rule"] = _chosen_holdout["selected"].astype(bool)
+
+# Normalize group labels (handles 'A'/'B' or 'Group A'/'Group B')
+norm_group = (
+    eval_2023[GROUP_COL]
+    .astype(str)
+    .str.strip()
+    .str.replace(r"(?i)^group\s*", "", regex=True)
+    .str.upper()
+)
+eval_2023["group_ab"] = norm_group
+
+ab_2023 = eval_2023[eval_2023["group_ab"].isin(["A", "B"])].copy()
+
+group_summary = (
+    ab_2023.groupby("group_ab", as_index=False)
+    .agg(
+        total_2023_returns=("selected_by_rule", "count"),
+        selected_count=("selected_by_rule", "sum"),
+    )
+)
+group_summary["selected_count"] = group_summary["selected_count"].astype(int)
+group_summary["not_selected_count"] = (
+    group_summary["total_2023_returns"] - group_summary["selected_count"]
+)
+group_summary["selection_rate_pct"] = (
+    100.0 * group_summary["selected_count"] / group_summary["total_2023_returns"]
+).round(2)
+group_summary["share_of_selected_list_pct"] = (
+    100.0
+    * group_summary["selected_count"]
+    / max(group_summary["selected_count"].sum(), 1)
+).round(2)
+
+print(f"\n=== 2023 Selection Comparison by {GROUP_COL} (threshold={chosen_threshold:.2f}) ===")
+display(group_summary)
+
+# Summarize counts and flag any gap as requiring a substantive reason
+rates = dict(zip(group_summary["group_ab"], group_summary["selection_rate_pct"]))
+counts = dict(zip(group_summary["group_ab"], group_summary["selected_count"]))
+totals = dict(zip(group_summary["group_ab"], group_summary["total_2023_returns"]))
+
+rate_a, rate_b = rates.get("A", 0.0), rates.get("B", 0.0)
+gap_pp = abs(rate_a - rate_b)
+higher_grp = "Group A" if rate_a >= rate_b else "Group B"
+
+print(
+    f"Group A: {counts.get('A', 0)} of {totals.get('A', 0)} returns selected ({rate_a:.2f}%). "
+    f"Group B: {counts.get('B', 0)} of {totals.get('B', 0)} returns selected ({rate_b:.2f}%)."
+)
+print(
+    f"Selection-rate gap: {gap_pp:.2f} percentage points ({higher_grp} selected at a higher rate) — "
+    "this disparity must be investigated to determine whether it reflects genuine differences in "
+    "underlying return characteristics (e.g., deduction missingness, withholding, or income ratios) "
+    "rather than proxy bias or unintended subgroup skew before deploying the list."
+)
 
 # COMMAND ----------
 
@@ -482,4 +802,51 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+side_task_decisions = [
+    {
+        "task": "cover_sheet_summary",
+        "technique": "prompting",
+        "labelled_data": "None: the group keeps no past summaries marked good or bad.",
+        "build_cost": "TODO (your words): e.g. writing and testing a prompt vs. collecting and labelling summaries to train on.",
+        "run_cost": "TODO (your words): one model call per case, plus review time.",
+        "harm_if_wrong": "TODO (your words): e.g. a wrong or invented detail could mislead the examiner about the case.",
+        "data_handling": "TODO (your words): what return data may go into a prompt under the course's data-handling rules.",
+        "reasons": (
+            "Summarizes known case/return attributes into a readable briefing using "
+            "explicit formatting and grounding rules without requiring a labeled "
+            "training corpus; easy to adjust as briefing templates evolve."
+        ),
+        "checked_by": (
+            "Reviewing lead / intake lead (pre-assignment check) and the "
+            "assigned examiner (against source return/case records)."
+        ),
+    },
+    {
+        "task": "route_pay_over_time_letters_to_three_teams",
+        "technique": "TODO: your choice (trained model or prompting)",
+        "labelled_data": "6,000 past letters, each marked with the team that answered it; about 40 new letters a week.",
+        "build_cost": "TODO (your words): e.g. training and scoring a three-team classifier on held-out letters vs. writing a prompt.",
+        "run_cost": "TODO (your words): cost per letter at about 40 a week for each approach.",
+        "harm_if_wrong": "A letter sent to the wrong team waits until that team sends it on (delayed, not lost).",
+        "data_handling": "TODO (your words): what letter content may go into a prompt under the course's data-handling rules.",
+        "reasons": (
+            "TODO (your words): decide from the 6,000 labelled letters, the cost and the harm above. "
+            "The previous text said there were no historical routing labels, which contradicts CHALLENGE.md."
+        ),
+        "checked_by": (
+            "Intake coordinator / team leads (reviewing ambiguous or edge-case "
+            "letters and periodic quality spot-checks)."
+        ),
+    },
+]
+
+for item in side_task_decisions:
+  print(f"Task: {item['task']}")
+  print(f"  Technique:     {item['technique']}")
+  print(f"  Labelled data: {item['labelled_data']}")
+  print(f"  Build cost:    {item['build_cost']}")
+  print(f"  Run cost:      {item['run_cost']}")
+  print(f"  Harm if wrong: {item['harm_if_wrong']}")
+  print(f"  Data handling: {item['data_handling']}")
+  print(f"  Reasons:       {item['reasons']}")
+  print(f"  Checked by:    {item['checked_by']}\n")

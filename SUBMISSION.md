@@ -55,7 +55,23 @@ and to run) and the harm of a wrong answer, and who checks the output.
 
 ### The cover-sheet summary
 
+- **Labelled data the group has:** none. The group keeps no past summaries marked good or bad.
+- **Choice:** TODO (your choice; the notebook's section 6 cell currently records prompting).
+- **Cost to build and to run:** TODO (your words).
+- **Harm of a wrong summary:** TODO (your words).
+- **Data handling for any prompt:** TODO (your words).
+- **Who checks the output:** TODO (your words).
+- **Reasons:** TODO (your words, in full sentences).
+
 ### Letters about paying over time, sent to one of three teams
+
+- **Labelled data the group has:** 6,000 past letters, each marked with the team that answered it. About 40 new letters arrive each week.
+- **Choice:** TODO (your choice).
+- **Cost to build and to run:** TODO (your words).
+- **Harm of a letter sent to the wrong team:** it waits until that team sends it on.
+- **Data handling for any prompt:** TODO (your words).
+- **Who checks the output:** TODO (your words).
+- **Reasons:** TODO (your words, in full sentences).
 
 ## Files and limits
 
