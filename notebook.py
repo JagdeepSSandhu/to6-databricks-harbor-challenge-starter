@@ -346,15 +346,19 @@ best_choice = selection_pool.sort_values(
     by=["precision", "tp", "recall"], ascending=[False, False, False]
 ).iloc[0]
 
-chosen_candidate = best_choice["candidate"]
-chosen_threshold = float(best_choice["threshold"])
-chosen_model = fitted_models[chosen_candidate]
-
 print(
-    f"Selected: {chosen_candidate} @ threshold={chosen_threshold:.2f} | "
-    f"2023 precision={best_choice['precision']:.4f}, recall={best_choice['recall']:.4f}, "
-    f"flagged={int(best_choice['flagged_count'])} / capacity {CAPACITY_2023}"
+    f"Highest-precision threshold within capacity (for reference): {best_choice['candidate']} @ "
+    f"{float(best_choice['threshold']):.2f} | precision={best_choice['precision']:.4f}, "
+    f"recall={best_choice['recall']:.4f}, flagged={int(best_choice['flagged_count'])} / capacity {CAPACITY_2023}"
 )
+
+# Decision (SUBMISSION.md): a missed change costs the group more than a no-change examination,
+# so the list is filled to capacity. Threshold 0.0 = no score floor: final_flags takes the top
+# CAPACITY returns by the tie rule. Logistic regression catches more 2023 changes at capacity.
+chosen_candidate = "logistic-regression"
+chosen_threshold = 0.0
+chosen_model = fitted_models[chosen_candidate]
+print(f"Chosen: {chosen_candidate}, filled to capacity (threshold {chosen_threshold:.2f}, capacity {CAPACITY_2023} on 2023)")
 
 # --- Log Each Candidate as Its Own MLflow Run & Export via Helper ---
 mlflow.set_experiment(EXPERIMENT)
@@ -567,6 +571,26 @@ for r in logged_runs:
   assert (tn, fp, fn, tp) == (int(r["tn"]), int(r["fp"]), int(r["fn"]), int(r["tp"])), r["run_name"]
 assert len(new_returns_list) == 500 and new_returns_list["selected"].sum() <= CAPACITY_LIMIT
 print("Exports match the logged metrics; files:", sorted(p.name for p in OUTPUTS.glob("*.csv")))
+
+# COMMAND ----------
+
+# DBTITLE 1,Compare 2023 errors: policy threshold vs filling to capacity
+# Rule 7: show how the stricter cutoff changes the errors that matter, on the 2023 holdout.
+# "fill to capacity" = top CAPACITY_2023 returns by the tie rule, no threshold.
+cutoff_comparison = []
+for run_id, h in holdout_by_run.items():
+  for policy, thr in [("stricter threshold 0.80", 0.80), (f"fill to capacity (top {CAPACITY_2023})", -np.inf)]:
+    flags = final_flags(h["change_score"], h["return_id"], thr, CAPACITY_2023)
+    m = score_predictions(pd.Series(h["actual_change"]), h["change_score"], thr, y_pred=flags)
+    cutoff_comparison.append({
+        "candidate": h["run_name"], "run_id": run_id, "policy": policy, "flagged": int(flags.sum()),
+        "tp_changes_caught": int(m["tp"]), "fp_no_change_opened": int(m["fp"]),
+        "fn_changes_missed": int(m["fn"]), "tn": int(m["tn"]),
+        "precision": round(m["precision"], 4), "recall": round(m["recall"], 4),
+    })
+display(pd.DataFrame(cutoff_comparison))
+print(f"2024: {int((df_2024['change_probability'] >= 0.80).sum())} returns at or above 0.80; "
+      f"capacity {CAPACITY_LIMIT}; capacity cutoff {cutoff_2024:.4f}")
 
 # COMMAND ----------
 
@@ -807,10 +831,10 @@ side_task_decisions = [
         "task": "cover_sheet_summary",
         "technique": "prompting",
         "labelled_data": "None: the group keeps no past summaries marked good or bad.",
-        "build_cost": "TODO (your words): e.g. writing and testing a prompt vs. collecting and labelling summaries to train on.",
-        "run_cost": "TODO (your words): one model call per case, plus review time.",
-        "harm_if_wrong": "TODO (your words): e.g. a wrong or invented detail could mislead the examiner about the case.",
-        "data_handling": "TODO (your words): what return data may go into a prompt under the course's data-handling rules.",
+        "build_cost": "Writing and testing a prompt, rather than collecting and labelling summaries to train on; a couple of days of development and a week to validate the results with the group.",
+        "run_cost": "One model call per case, plus review time.",
+        "harm_if_wrong": "A wrong or invented detail could mislead the examiner about the case.",
+        "data_handling": "Do not include any PII data that could be exposed.",
         "reasons": (
             "Summarizes known case/return attributes into a readable briefing using "
             "explicit formatting and grounding rules without requiring a labeled "
@@ -823,15 +847,16 @@ side_task_decisions = [
     },
     {
         "task": "route_pay_over_time_letters_to_three_teams",
-        "technique": "TODO: your choice (trained model or prompting)",
+        "technique": "prompting (an LLM classifies which team receives the letter)",
         "labelled_data": "6,000 past letters, each marked with the team that answered it; about 40 new letters a week.",
-        "build_cost": "TODO (your words): e.g. training and scoring a three-team classifier on held-out letters vs. writing a prompt.",
-        "run_cost": "TODO (your words): cost per letter at about 40 a week for each approach.",
+        "build_cost": "Training and scoring a three-team classifier on held-out letters vs. writing a prompt; a few days of development time to deploy the agentic solution.",
+        "run_cost": "About 40 letters a week (about 2,000 a year): one model call per letter, plus review time.",
         "harm_if_wrong": "A letter sent to the wrong team waits until that team sends it on (delayed, not lost).",
-        "data_handling": "TODO (your words): what letter content may go into a prompt under the course's data-handling rules.",
+        "data_handling": "Don't include any PII data.",
         "reasons": (
-            "TODO (your words): decide from the 6,000 labelled letters, the cost and the harm above. "
-            "The previous text said there were no historical routing labels, which contradicts CHALLENGE.md."
+            "LLMs are a good time saver but can't be trusted without human review. "
+            "Prompting is quicker to start than training a classifier on the 6,000 labelled letters, "
+            "and the harm of a wrong answer is low: a misrouted letter is only delayed, not lost."
         ),
         "checked_by": (
             "Intake coordinator / team leads (reviewing ambiguous or edge-case "
